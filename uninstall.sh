@@ -5,6 +5,28 @@
 
 set -e
 
+# --yes removes ServerHub without asking anything, for a program that runs this script. It keeps
+# the configuration, because nobody was there to agree to losing it.
+YES=false
+for ARG in "$@"; do
+    case "$ARG" in
+        --yes|-y) YES=true ;;
+        *) echo "Usage: $0 [--yes]"; exit 1 ;;
+    esac
+done
+
+# ask <question> <answer with --yes>
+ask() {
+    if [ "$YES" = true ]; then
+        [ "$2" = y ]
+        return
+    fi
+    REPLY=""
+    read -p "$1 [y/N] " -n 1 -r < /dev/tty || true
+    echo
+    [[ $REPLY =~ ^[Yy]$ ]]
+}
+
 INSTALL_DIR="$HOME/.local"
 CONFIG_DIR="$HOME/.config/serverhub"
 WIDGETS_DIR="$INSTALL_DIR/share/serverhub"
@@ -28,11 +50,9 @@ echo "  • Binary: $BINARY_PATH"
 [ -d "$CONFIG_DIR" ] && echo "  • Configuration: $CONFIG_DIR (optional - will ask)"
 echo ""
 
-read -p "Continue with uninstallation? [y/N] " -n 1 -r < /dev/tty
-echo
-if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+if ! ask "Continue with uninstallation?" y; then
     echo "Uninstallation cancelled."
-    exit 0
+    exit 1 # nothing was removed, and a program that runs this must be able to tell
 fi
 
 echo ""
@@ -66,9 +86,7 @@ if [ -d "$CONFIG_DIR" ]; then
     echo ""
     echo "Configuration directory found: $CONFIG_DIR"
     echo "This contains your config.yaml and any custom widgets."
-    read -p "Remove configuration directory? [y/N] " -n 1 -r < /dev/tty
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
+    if ask "Remove configuration directory?" n; then
         rm -rf "$CONFIG_DIR"
         echo "✓ Removed configuration: $CONFIG_DIR"
     else
@@ -89,13 +107,36 @@ fi
 if [ "$COMPLETION_FOUND" = true ]; then
     echo ""
     echo "Shell completion configuration found in: $SHELL_RC"
-    read -p "Remove completion configuration? [y/N] " -n 1 -r < /dev/tty
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        # Remove ServerHub completion lines from shell config
-        sed -i '/# ServerHub completion/,+3d' "$SHELL_RC"
-        echo "✓ Removed completion configuration from: $SHELL_RC"
-        echo "  Note: Reload your shell or run: source $SHELL_RC"
+    if ask "Remove completion configuration?" y; then
+        # Only the four lines install.sh wrote, and only when they are still as it wrote them, so
+        # lines the user changed or added are never taken out. Written in place: a link stays a link.
+        KIND=bash
+        [ "$SHELL_RC" = "$HOME/.zshrc" ] && KIND=zsh
+        KEPT=$(mktemp)
+        if awk -v kind="$KIND" '
+            BEGIN {
+                want[1] = "# ServerHub completion"
+                want[2] = "if command -v serverhub &> /dev/null; then"
+                want[3] = "    source <(serverhub completion " kind " 2>/dev/null || true)"
+                want[4] = "fi"
+            }
+            { line[NR] = $0 }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    if (line[i] == want[1] && line[i+1] == want[2] && line[i+2] == want[3] && line[i+3] == want[4]) {
+                        i += 3; found = 1; continue
+                    }
+                    print line[i]
+                }
+                exit !found
+            }' "$SHELL_RC" > "$KEPT"; then
+            cat "$KEPT" > "$SHELL_RC"
+            echo "✓ Removed completion configuration from: $SHELL_RC"
+            echo "  Note: Reload your shell or run: source $SHELL_RC"
+        else
+            echo "⊘ The completion lines were changed, so they were left in: $SHELL_RC"
+        fi
+        rm -f "$KEPT"
     else
         echo "⊘ Kept completion configuration in: $SHELL_RC"
     fi
