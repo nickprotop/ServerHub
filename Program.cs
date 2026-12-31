@@ -51,6 +51,7 @@ public class Program
     private static string? _configPath;
     private static DateTime _lastConfigLoadTime = DateTime.MinValue;
     private static CommandPaletteService? _commandPaletteService;
+    private static CommandPalette? _commandPalette;
     private static StatusBarManager? _statusBarManager;
     private static int _initialLoadPendingCount = 0;
     private static readonly object _initialLoadLock = new object();
@@ -442,8 +443,8 @@ public class Program
             _renderer = new WidgetRenderer();
             _layoutEngine = new LayoutEngine();
             _refreshService = new WidgetRefreshService(_executor, _parser, _config, storageService);
-            _commandPaletteService = new CommandPaletteService();
-            RegisterCommandPaletteCallbacks();
+            _commandPaletteService = new CommandPaletteService(id => _focusManager?.FocusWidget(id), RunWidgetAction);
+            RegisterSystemCommands(_commandPaletteService);
 
             // Initialize ConsoleEx window system
             var topStatusElement = new StatusTextElement("");
@@ -2151,94 +2152,65 @@ Select a disabled widget and check 'Enabled' to show it on the dashboard.";
     }
 
     /// <summary>
-    /// Register system command callbacks for command palette
+    /// Register the dashboard's own commands for the command palette
     /// </summary>
-    private static void RegisterCommandPaletteCallbacks()
+    private static void RegisterSystemCommands(CommandPaletteService service)
     {
-        if (_commandPaletteService == null)
-            return;
+        void Add(string id, string text, string shortcut, string icon, int priority, Action run) =>
+            service.RegisterSystemCommand(new PaletteItem(text, run)
+            {
+                Id = id, Category = "Dashboard", Shortcut = shortcut, Icon = icon, Priority = priority
+            });
 
-        _commandPaletteService.RegisterSystemCommand("system-refresh-all", RefreshAllWidgets);
-        _commandPaletteService.RegisterSystemCommand("system-toggle-pause", TogglePause);
-        _commandPaletteService.RegisterSystemCommand("system-configure", ShowConfigDialog);
-        _commandPaletteService.RegisterSystemCommand("system-marketplace", ShowMarketplaceBrowser);
-        _commandPaletteService.RegisterSystemCommand("system-help", ShowHelpOverlay);
+        Add("system-refresh-all", "Refresh all widgets", "F5", "↻", 100, RefreshAllWidgets);
+        Add("system-toggle-pause", "Pause or resume the refresh", "Space", "‖", 90, TogglePause);
+        Add("system-configure", "Configure widgets", "F2", "⚙", 80, ShowConfigDialog);
+        Add("system-marketplace", "Browse the marketplace", "F3", "◆", 70, ShowMarketplaceBrowser);
+        Add("system-help", "Show help", "F1", "?", 60, ShowHelpOverlay);
     }
 
     /// <summary>
-    /// Show command palette dialog
+    /// Show the command palette. It asks for the commands each time, as the widgets have them then
     /// </summary>
     private static void ShowCommandPalette()
     {
-        if (_windowSystem == null || _commandPaletteService == null)
+        if (_windowSystem == null || _commandPaletteService is not { } service)
             return;
 
-        // Gather all commands
-        var commands = _commandPaletteService.GetAllCommands(_widgetDataCache, _focusManager);
-
-        // Show command palette
-        CommandPaletteDialog.Show(_windowSystem, selectedCommand =>
+        if (_commandPalette == null)
         {
-            if (selectedCommand != null)
+            _commandPalette = Controls.CommandPalette()
+                .WithItems(() => service.GetAllCommands(_widgetDataCache))
+                .Build();
+
+            // Open, it takes every key but a global shortcut: this one lets Ctrl+P close it again
+            _windowSystem.RegisterGlobalShortcut(ConsoleModifiers.Control, ConsoleKey.P, () =>
             {
-                ExecutePaletteCommand(selectedCommand);
-            }
-        }, commands);
+                if (!_commandPalette.IsOpen) return false;
+                _commandPalette.Close();
+                return true;
+            });
+        }
+
+        _commandPalette.Open(_windowSystem);
     }
 
     /// <summary>
-    /// Execute a command selected from the palette
+    /// Ask about an action of a widget, run it, and refresh the widget when the action wants that
     /// </summary>
-    private static void ExecutePaletteCommand(PaletteCommand command)
+    private static void RunWidgetAction(string widgetId, WidgetAction action)
     {
         if (_windowSystem == null)
             return;
 
-        switch (command.Type)
+        // No parent: it returns to the dashboard
+        ActionExecutionDialog.Show(action, _windowSystem, parentWindow: null, onComplete: async result =>
         {
-            case CommandType.System:
-                // Execute system command (refresh, pause, configure, etc.)
-                command.Execute?.Invoke();
-                break;
-
-            case CommandType.Navigation:
-                // Focus widget
-                if (command.WidgetId != null && _focusManager != null)
-                {
-                    _focusManager.FocusWidget(command.WidgetId);
-                }
-                break;
-
-            case CommandType.WidgetAction:
-                // Execute widget action
-                if (command.Action != null)
-                {
-                    // Show action execution dialog (no parent, returns to dashboard)
-                    ActionExecutionDialog.Show(
-                        command.Action,
-                        _windowSystem,
-                        parentWindow: null,  // No parent - returns to dashboard
-                        onComplete: async (result) =>
-                        {
-                            // Refresh widget if action requests it
-                            if (command.Action.RefreshAfterSuccess && result.ExitCode == 0 && command.WidgetId != null && _config != null)
-                            {
-                                var widgetConfig = _config.Widgets.GetValueOrDefault(command.WidgetId);
-                                if (widgetConfig != null)
-                                {
-                                    await RefreshWidgetAsync(command.WidgetId, widgetConfig, force: true);
-                                }
-                            }
-                        }
-                    );
-                }
-                break;
-
-            case CommandType.Recent:
-                // Re-execute recent command
-                command.Execute?.Invoke();
-                break;
-        }
+            if (action.RefreshAfterSuccess && result.ExitCode == 0
+                && _config?.Widgets.GetValueOrDefault(widgetId) is { } widgetConfig)
+            {
+                await RefreshWidgetAsync(widgetId, widgetConfig, force: true);
+            }
+        });
     }
-
 }
